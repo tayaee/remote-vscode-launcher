@@ -28,7 +28,7 @@ c:\> ssh -o BatchMode=yes <linux-hostname> "echo ssh-ok"
 ### [3] Windows -> Linux: does VS Code Remote-SSH open?
 
 ```powershell
-c:\> code --folder-uri "vscode-remote://ssh-remote+<linux-hostname>/home/<linux-login-id>/src/demo"
+c:\> code --remote ssh-remote+<linux-login-id>@<linux-hostname> /home/<linux-login-id>/src/demo
 # expect: a VS Code window opens on that folder (close it after the test)
 # fail -> Host alias / User / Remote-SSH extension wrong
 ```

@@ -45,8 +45,7 @@ from .common import (
     LEGACY_ENV_HOST,
     LEGACY_ENV_PORT,
     LEGACY_ENV_TOKEN,
-    build_folder_uri,
-    build_launch_command,
+    build_remote_command,
     detect_client_ip,
     format_command,
     friendly_command,
@@ -126,19 +125,19 @@ def _post_launch(url: str, body: bytes, token: str | None, timeout: float) -> tu
         return resp.read().decode("utf-8", "replace"), resp.status
 
 
-def _print_result(server: str, port: int, uri: str, ok: bool, reason: str = "") -> None:
+def _print_result(server: str, port: int, cmd_str: str, ok: bool, reason: str = "") -> None:
     """Final two-line result log (stdout).
 
     Success:
         rvl (remote vscode launcher) is connecting to <server>:<port>
-        to run [code --folder-uri <uri>].
+        to run [<cmd_str>].
         succeeded.
     Failure:
         ... same first line ...
         failed. (<reason>)
     """
     print(f"rvl (remote vscode launcher) is connecting to {server}:{port} "
-          f"to run [code --folder-uri {uri}].")
+          f"to run [{cmd_str}].")
     if ok:
         print("succeeded.")
     else:
@@ -190,16 +189,17 @@ def _run(path, path_opt, server, port, token, ssh_host, timeout, dry_run, do_upd
         return 2
 
     try:
-        preview_uri = build_folder_uri(ssh_host, target_dir)
+        preview_cmd = build_remote_command("code", ssh_host, target_dir, user=user or None)
     except ValueError as e:
         print(f"[rvl] error: {e}", file=sys.stderr)
         return 2
+    preview_str = format_command(friendly_command(preview_cmd))
 
     payload = {"path": target_dir, "host": ssh_host, "hostname": hostname, "user": user}
 
     if verbose or dry_run:
         print(f"[rvl] payload: {json.dumps(payload)}", file=sys.stderr)
-        print(f"[rvl] will open: {preview_uri}", file=sys.stderr)
+        print(f"[rvl] will run: {preview_str}", file=sys.stderr)
     if dry_run:
         print(f"[rvl] POST http://{server}:{port}/launch", file=sys.stderr)
         return 0
@@ -245,7 +245,7 @@ def _run(path, path_opt, server, port, token, ssh_host, timeout, dry_run, do_upd
                 print("[rvl] hint: try --ssh-host <Remote-SSH Host alias from Windows ssh config>.",
                       file=sys.stderr)
             reason = f"HTTP {e.code} {detail}".strip()
-            _print_result(server, port, preview_uri, False, reason)
+            _print_result(server, port, preview_str, False, reason)
             return 1
         except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
             last_error = e
@@ -268,29 +268,29 @@ def _run(path, path_opt, server, port, token, ssh_host, timeout, dry_run, do_upd
                   "pass --server explicitly.", file=sys.stderr)
         reason_obj = getattr(last_error, "reason", last_error) \
             if isinstance(last_error, urllib.error.URLError) else last_error
-        _print_result(server, port, preview_uri, False, str(reason_obj))
+        _print_result(server, port, preview_str, False, str(reason_obj))
         return 1
 
     try:
         data = json.loads(raw) if raw else {}
     except ValueError:
         data = {"raw": raw}
-    uri = data.get("uri", preview_uri) if isinstance(data, dict) else preview_uri
     if status == 200:
         if isinstance(data, dict):
-            if data.get("ssh_config") == "added":
-                print(f"[rvl] ssh config updated: log in as '{data.get('ssh_user')}'.",
+            if data.get("ssh_config") == "override" and data.get("ssh_user"):
+                print(f"[rvl] will log in as '{data.get('ssh_user')}' "
+                      f"via command line (user@host).",
                       file=sys.stderr)
             elif data.get("warning"):
                 print(f"[rvl] warning: {data['warning']}", file=sys.stderr)
         reported = data.get("cmd") if isinstance(data, dict) else None
         cmd = ([str(a) for a in reported] if isinstance(reported, list) and reported
-               else build_launch_command("code", str(uri)))
+               else preview_cmd)
         print(f"Remote VS Code launched successfully via {server}:{port}. "
               f"Command line: {format_command(friendly_command(cmd))}")
         return 0
     print(f"[rvl] unexpected status HTTP {status}: {raw}", file=sys.stderr)
-    _print_result(server, port, uri, False, f"HTTP {status} {raw}".strip())
+    _print_result(server, port, preview_str, False, f"HTTP {status} {raw}".strip())
     return 1
 
 

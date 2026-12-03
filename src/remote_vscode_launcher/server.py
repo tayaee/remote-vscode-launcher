@@ -10,8 +10,9 @@ Then from the remote Linux box (inside SSH):
     rvl --server <windows-ip>
 
 Protocol (JSON over HTTP):
-    POST /launch  {"path": "/home/user/proj", "host": "myserver", ...}
-    -> launches ``code --folder-uri vscode-remote://ssh-remote+myserver/home/user/proj``
+    POST /launch  {"path": "/home/user/proj", "host": "myserver", "user": "user2", ...}
+    -> launches ``code --remote ssh-remote+user2@myserver /home/user/proj``
+       (login id is overridden on the command line via ``user@host``)
 
 Auth: if the server was started with a token, the client must send
 ``Authorization: Bearer <token>`` or ``X-Rvl-Token: <token>``.
@@ -49,9 +50,8 @@ from .common import (
     LEGACY_ENV_HOST,
     LEGACY_ENV_PORT,
     LEGACY_ENV_TOKEN,
-    build_folder_uri,
-    build_launch_command,
-    ensure_ssh_user,
+    build_remote_authority,
+    build_remote_command,
     find_code_binary,
     format_command,
     normalize_token,
@@ -182,29 +182,21 @@ def make_handler(config: ServerConfig):
                               "or start server with --default-host"},
                 )
                 return
+            # Windows <-> Linux login ids may differ. Override the login id
+            # on the command line via `user@host`, e.g.
+            # `code --remote ssh-remote+user2@spark2.local /home/user2/src`.
+            login_user = str(data.get("user") or "").strip()
             try:
-                uri = build_folder_uri(ssh_host, remote_path)
+                build_remote_authority(ssh_host, user=login_user or None)
             except ValueError as e:
                 _send_json(self, 400, {"error": str(e)})
                 return
 
-            # Windows <-> Linux login ids may differ. The folder URI cannot
-            # carry a username, so make the ssh config log in as the Linux id.
-            login_user = str(data.get("user") or "").strip()
             ssh_result: dict = {}
             if login_user:
-                try:
-                    server_user = getpass.getuser()
-                except Exception:  # noqa: BLE001
-                    server_user = ""
-                if server_user and login_user == server_user:
-                    ssh_result = {"ssh_user": login_user, "ssh_config": "ok"}
-                else:
-                    status, message = ensure_ssh_user(ssh_host, login_user)
-                    ssh_result = {"ssh_user": login_user, "ssh_config": status}
-                    log.info("SSH user handling for %s: %s (%s)", ssh_host, status, message)
-                    if status in ("missing", "error"):
-                        ssh_result["warning"] = message
+                ssh_result = {"ssh_user": login_user, "ssh_config": "override"}
+                log.info("SSH user override for %s: %s (via user@host in command line)",
+                         ssh_host, login_user)
 
             log.info("Launch request from %s:%d: host=%s path=%s user=%s",
                        *self.client_address[:2], ssh_host, remote_path, login_user or "-")
@@ -212,8 +204,8 @@ def make_handler(config: ServerConfig):
             if config.dry_run:
                 _send_json(self, 200, {
                     "status": "dry-run",
-                    "uri": uri,
-                    "cmd": build_launch_command(config.code_binary, uri),
+                    "cmd": build_remote_command(config.code_binary, ssh_host, remote_path,
+                                                user=login_user or None),
                     **ssh_result,
                 })
                 return
@@ -227,7 +219,8 @@ def make_handler(config: ServerConfig):
             try:
                 # Detached so the HTTP response returns immediately and the
                 # VS Code process outlives the handler thread.
-                cmd = build_launch_command(code_bin, uri)
+                cmd = build_remote_command(code_bin, ssh_host, remote_path,
+                                           user=login_user or None)
                 log.info("Executing for %s:%d: %s", *self.client_address[:2], format_command(cmd))
                 kwargs: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
                 if os.name == "nt":
@@ -240,10 +233,10 @@ def make_handler(config: ServerConfig):
                 _send_json(self, 500, {"error": f"failed to launch VS Code: {e}"})
                 return
 
-            log.info("VS Code launched successfully for %s:%d: uri=%s",
-                     *self.client_address[:2], uri)
+            log.info("VS Code launched successfully for %s:%d: cmd=%s",
+                     *self.client_address[:2], format_command(cmd))
 
-            _send_json(self, 200, {"status": "launched", "uri": uri, "cmd": cmd, **ssh_result})
+            _send_json(self, 200, {"status": "launched", "cmd": cmd, **ssh_result})
 
     return LaunchHandler
 
@@ -263,7 +256,7 @@ def make_handler(config: ServerConfig):
 @click.option("--default-host", default=None,
               help="Default Remote-SSH Host alias when the trigger omits 'host'.")
 @click.option("--dry-run", is_flag=True,
-              help="Accept requests but only log the URI instead of launching VS Code.")
+              help="Accept requests but only log the command instead of launching VS Code.")
 @click.option("--update", "--upgrade", "do_update", is_flag=True,
               help="Self-update via 'uv tool install --force' and exit.")
 @click.option("--verbose", is_flag=True, help="Verbose logging.")
